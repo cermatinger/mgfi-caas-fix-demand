@@ -1,0 +1,548 @@
+---
+author: "Chris Ermatinger"
+title: "Build flight couplets from MGFI and CAAS data"
+output: html_document
+date: "2023-11-16"
+params:
+  #airac_cycle: 2113
+  month_date: "2025-01-13"
+  track_type: "fr24"
+  project_root: "hdfs:///project/CWIF/"
+  input_couplet_root: "hdfs:///project/CWIF/cermatinger/caas_python_translation"
+  root_mgfi_fr24: "hbase://hdp1-ha/mgfi:3.1.1"
+  root_mgfi_aireon: "hbase://hdp1-ha/mgfi:caas-3.1.3-aireon"
+  root_mgfi_caas: "hbase://hdp1-ha/mgfi:caas-3.1.3" 
+  input_subdirectory_fr24: "/fr24_ThreadedTrack/flight_couplets/"
+  input_subdirectory_aireon: "/aireon_ThreadedTrack/flight_couplets/"
+  output_subdirectory_fr24: "/fr24_ThreadedTrack/flight_couplets_with_terminal_sid_star_v3/"
+  output_subdirectory_aireon: "/aireon_ThreadedTrack/flight_couplets_with_terminal_sid_star_v3/"
+  #nav_service_url: "https://prod.cre.gov.aws.mitre.org/akela/akela-nav-service-gateway/v1/get_nav_data"
+  cluster: "cdp1"
+  write_output: FALSE
+  num_executors: 50
+  num_partitions: 200
+
+---
+
+## Set up
+
+```{r setup, include=TRUE, message=FALSE}
+
+# weeks 8 - 27 missing - FusedSchedule MGFI:CAAS
+
+Sys.time()
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load libraries
+library(dplyr)
+#library(sparklyr.caasd)
+library(sparklyr.cit)
+library(caasddb)
+library(tdp.api)
+library(tidyverse)
+library(sparklyr)
+library(data.table)
+library(cda.api)
+library(lubridate)
+library(ggplot2)
+library(sparklyr.udfs)
+library(sparklyr.nested)
+library(sparklyr.datetime)
+library(dbplyr)
+library(jsonlite)
+library(httr)
+library(glue)
+
+#rgdal.caasd::geo_lib_load()
+library(sf)
+library(geosphere)
+
+# if (params$cluster == "hdp1") {
+#   library(clusterconf.hdp1)
+#   sparklyr.cit::use_hdp1_cluster()
+# } else {
+#   sparklyr.cit::use_cdp1_cluster()
+# }
+
+# set timezone
+Sys.setenv("TZ" = "UTC")
+
+# load schema functions from ./functions directory
+source("./functions/schema/airspace_assign_schema.R", local = environment())
+source("./functions/schema/fused_schedule_schema.R", local = environment())
+source("./functions/schema/airport_runway_assign_schema.R", local = environment())
+source("./functions/schema/threaded_track_schema.R", local = environment())
+source("./functions/schema/flight_plan_trajectory.R", local = environment())
+
+```
+
+## Set parameters for data pull
+
+```{r data_pull_parameters, include=TRUE}
+
+# directory structure
+hdfs_project_root <- params$project_root
+
+# input data root
+input_data_root <- params$input_couplet_root
+
+if(params$track_type == "fr24") {
+  input_track_root <- params$root_mgfi_fr24
+  input_traj_root <- params$root_mgfi_caas
+  input_subdirectory <- params$input_subdirectory_fr24
+  output_subdirectory <- params$output_subdirectory_fr24
+} else {
+  input_track_root <- params$root_mgfi_aireon
+  input_traj_root <- params$root_mgfi_caas
+  input_subdirectory <- params$input_subdirectory_aireon
+  output_subdirectory <- params$output_subdirectory_aireon
+}
+
+# format timestamps
+st_char <- paste0(params$month_date, " 00:00")
+st <- to_unix_time(ymd_hm(st_char))
+et <- to_unix_time(ymd_hm(st_char) + lubridate::days(1))
+year_char <- as.character(lubridate::year(from_unix_time(st)))
+month_char <- str_pad(string = lubridate::month(from_unix_time(st)), width = 2, side = "left", pad = "0")
+day_char <- str_pad(string = lubridate::day(from_unix_time(st)), width = 2, side = "left", pad = "0")
+yyyymmdd <- paste0(year_char, month_char, day_char)
+
+# # nav-sevice
+# nav_service_url <- params$nav_service_url
+# 
+# # delimeter
+# delimiter <- "^^^^^"
+
+
+
+```
+
+## Spark connection
+
+```{r set_spark_connection, include=TRUE}
+
+if (params$cluster == "cdp1") {
+  
+  # connect to CDP1 cluster
+  sparklyr.cit::use_cdp1_cluster()
+  
+  # Set spark connection
+  sc <- spark_connect_onprem(
+    spark_configs = list(
+      spark.yarn.archive = "hdfs:////user/data_access_prod/tdp-jupyter/spark-3.5.1/spark-libs-3.5.1.jar",
+      spark.executor.memoryOverhead = "8g",
+      spark.sql.objectHashAggregate.sortBased.fallbackThreshold = 256,
+      spark.sql.autoBroadcastJoinThreshold = -1,
+      spark.sql.session.timeZone = "UTC",
+      spark.driver.memory = "20g",
+      spark.driver.extraJavaOptions = "-Duser.timezone=UTC",
+      spark.executor.extraJavaOptions = "-Duser.timezone=UTC"
+    ),
+    default_shuffle_partitions = 10000,
+    executors = params$num_executors,
+    executor_cores = 5,
+    executor_memory = "24g",
+    queue = "root.standard.spark",
+    app_name = "pull_fp_submit_to_nav_service"
+  )
+} else if (params$cluster == "hdp1") {
+  # connect to HDP1 cluster
+  library(clusterconf.hdp1)
+  sparklyr.cit::use_hdp1_cluster()
+  
+  # Set spark connection
+  sc <- spark_connect_onprem(
+    spark_configs = list(
+      spark.yarn.archive = "hdfs:////user/data_access_prod/tdp-jupyter-dev/spark-3.5.1/spark-libs-3.5.1.jar",
+      spark.executor.memoryOverhead = "8g",
+      spark.sql.objectHashAggregate.sortBased.fallbackThreshold = 256,
+      spark.sql.autoBroadcastJoinThreshold = -1,
+      spark.sql.session.timeZone = "UTC",
+      spark.driver.memory = "50g",
+      spark.driver.extraJavaOptions = "-Duser.timezone=UTC",
+      spark.executor.extraJavaOptions = "-Duser.timezone=UTC",
+      spark.driver.extraClassPath = "/devel/data_access/services/spark/3.3.0/jars/ojdbc8.jar", 
+      spark.executor.extraClassPath = "/devel/data_access/services/spark/3.3.0/jars/ojdbc8.jar"
+    ),
+    default_shuffle_partitions = 10000,
+    executors = params$num_executors,
+    executor_cores = 5,
+    executor_memory = "24g",
+    queue = "spark",
+    app_name = "pull_fp_submit_to_nav_service"
+  )
+} else {
+  sc <- NULL
+}
+
+```
+
+
+## Pull in flights couplets
+
+1. Pull in an AIRAC cycle to spark
+2. Pull into memory WSSS flights to submit to the akela nav-service
+
+```{r pull_flight_couplet, include=TRUE, paged.print=FALSE, results="hide"}
+
+flight_data_dates <- seq.Date(from = ymd(params$month_date) - 1L, to = ymd(params$month_date) + 1L, by = "days")
+
+# pull in processed couplets from project directory
+# given the AIRAC cycle dates, pull the operational days from the combined flight track-traj couplets
+year_month_day_paths <- glue(
+  "op_year={year(flight_data_dates)}/op_month={month(flight_data_dates) %>% str_pad(2, pad = '0')}/op_day={day(flight_data_dates) %>% str_pad(2, pad = '0')}"
+  )
+
+input_data_path <- glue(
+  "<input_data_root><input_subdirectory>{<year_month_day_paths>}/*.parquet", 
+  .open = "<", 
+  .close = ">"
+  )
+
+
+
+# pull raw data into spark
+spark_read_parquet(
+    sc, 
+    name = "raw_couplets", 
+    path = input_data_path,
+    memory = FALSE
+  ) %>%
+  sdf_repartition(partition_by = c("caas_trajectories_key", "caas_track_key")) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "flights_couplets")
+
+```
+
+
+
+```{r rebuild_track_traj, paged.print=FALSE}
+
+# pull flight plan for flight into and out of WSSS and format the data to submit to the akela nav-service
+tbl(sc, "flights_couplets") %>%
+  
+  # data
+  #select(-caas_trajectory_points, -mgfi_track_points) %>%
+  mutate(
+      track_points = coalesce(caas_track_points, mgfi_track_points),
+      callsign = coalesce(caas_callsign, caas_fp_callsign),
+      dep_airport = coalesce(caas_ara_actual_departure_airport, mgfi_ara_actual_departure_airport),
+      dep_airport_runway_id = coalesce(caas_ara_actual_departure_runway_id),
+      arr_airport = coalesce(caas_ara_actual_arrival_airport, mgfi_ara_actual_arrival_airport),
+      arr_airport_runway_id = coalesce(caas_ara_actual_arrival_runway_id),
+      aircraft_type = coalesce(caas_fp_aircraft_type),
+    .after = "caas_trajectory_points"
+  ) %>%
+  #select(-caas_trajectory_points, -mgfi_track_points) %>%
+  
+  # select
+  select(
+    caas_trajectories_key, 
+    mgfi_track_key,
+    caas_track_key,
+    caas_trajectory_points,
+    track_points,
+    caas_fp_icao_route_string,
+    caas_trajectory_fixes,
+    callsign,
+    dep_airport,
+    dep_airport_runway_id,
+    arr_airport,
+    arr_airport_runway_id,
+    aircraft_type
+  ) %>%
+  
+  # persist track points
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "singapore_tracks") 
+
+
+# unnest track data
+tbl(sc, "singapore_tracks") %>%
+  select(caas_trajectories_key, caas_track_key, mgfi_track_key, track_points) %>%
+  sdf_unnest(track_points) %>%
+  rename(c(track_time = time, track_longitude = longitude, track_latitude = latitude, track_time = time, track_altitude = altitude)) %>%
+  sdf_persist(x = ., storage.level = "MEMORY_ONLY", name = "track_data")
+
+# unnest trajectory data
+tbl(sc, "singapore_tracks") %>%
+  select(caas_trajectories_key, caas_track_key, mgfi_track_key, caas_trajectory_points) %>%
+  sdf_unnest(caas_trajectory_points) %>%
+  rename(c(traj_time = time, traj_longitude = longitude, traj_latitude = latitude, traj_time = time, traj_altitude = altitude)) %>%
+  sdf_persist(x = ., storage.level = "MEMORY_ONLY", name = "traj_data")
+
+# join all flight data (every track point to every trajectory point for the flight)
+tbl(sc, "track_data") %>%
+  inner_join(tbl(sc, "traj_data")) %>%
+  sdf_persist(x = ., storage.level = "MEMORY_ONLY", name = "fc")
+
+# remove any trajectory points not associated with the track (for large gaps in the data)
+tbl(sc, "fc") %>%
+  ft_distance(
+    latitude1 = "track_latitude", longitude1 = "track_longitude", 
+    latitude2 = "traj_latitude", longitude2 = "traj_longitude", 
+    output_col = "dist_to_point"
+  ) %>%
+  group_by(caas_trajectories_key, caas_track_key, mgfi_track_key, track_time, track_longitude, track_latitude, track_altitude) %>%
+    mutate(min_dist_to_point = min(dist_to_point, na.rm = TRUE)) %>%
+  ungroup() %>%
+  
+  # only take trajectory points that are closest to "some" track point
+  filter(dist_to_point == min_dist_to_point) %>%
+  
+  # estimate the crossing time at each trajectory point based on the associated track points
+  group_by(caas_trajectories_key, caas_track_key, mgfi_track_key, traj_longitude, traj_time, traj_latitude, traj_altitude) %>%
+    mutate(mean_track_est_traj_time = mean(track_time, na.rm = TRUE)) %>%
+    mutate(abs_traj_time_alteration = abs(traj_time - mean_track_est_traj_time) / 60000) %>%
+    mutate(mean_track_est_traj_altitude = mean(track_altitude, na.rm = TRUE)) %>%
+  ungroup() %>%
+  
+  # calculate the time between track points
+  group_by(caas_trajectories_key, caas_track_key, mgfi_track_key) %>%
+    mutate(next_track_time = lead(x = track_time, n = 1, order_by = track_time)) %>%
+    mutate(next_track_longitude = lead(x = track_longitude, n = 1, order_by = track_time)) %>%
+    mutate(next_track_latitude = lead(x = track_latitude, n = 1, order_by = track_time)) %>%
+    mutate(next_track_diff_time_minutes = ((next_track_time - track_time) / 60000)) %>%
+    mutate(before_track_time = lag(x = track_time, n = 1, order_by = track_time)) %>%
+    mutate(before_track_longitude = lag(x = track_longitude, n = 1, order_by = track_time)) %>%
+    mutate(before_track_latitude = lag(x = track_latitude, n = 1, order_by = track_time)) %>%
+    mutate(before_track_diff_time_minutes = ((track_time - before_track_time) / 60000)) %>%
+  ungroup() %>%
+  
+  # calculate the time between trajectory points
+  group_by(caas_trajectories_key, mgfi_track_key) %>%
+    mutate(start_track_time = min(track_time, na.rm = TRUE)) %>%
+    mutate(end_track_time = max(track_time, na.rm = TRUE)) %>%
+    mutate(start_traj_time = min(traj_time, na.rm = TRUE)) %>%
+    mutate(end_traj_time = max(traj_time, na.rm = TRUE)) %>%
+    mutate(max_track_time_gap = max(next_track_diff_time_minutes, na.rm = TRUE)) %>%
+    mutate(max_traj_time_alteration = max(abs_traj_time_alteration, na.rm = TRUE)) %>%
+  ungroup() %>%
+  
+  sdf_persist(x = ., storage.level = "MEMORY_ONLY", name = "exploded_data")
+
+
+# nest the track data
+tbl(sc, "exploded_data") %>%
+  select(
+    caas_trajectories_key, caas_track_key, mgfi_track_key,
+    track_time, 
+    track_longitude, 
+    track_latitude, 
+    track_altitude, 
+    max_track_time_gap,
+    start_track_time,
+    end_track_time
+  ) %>%
+  mutate(
+    track_time = as.integer64(track_time),
+    track_longitude = as.double(track_longitude),
+    track_latitude = as.double(track_latitude),
+    track_altitude = as.double(track_altitude),
+    max_track_time_gap = as.double(max_track_time_gap),
+    start_track_time = as.integer64(start_track_time),
+    end_track_time = as.integer64(end_track_time)
+  ) %>%
+  sdf_distinct() %>%
+  mutate(
+    track_points = named_struct(
+      "track_time", track_time,
+      "track_longitude", track_longitude,
+      "track_latitude", track_latitude,
+      "track_altitude", track_altitude
+    )
+  ) %>%
+  group_by(caas_trajectories_key, caas_track_key, mgfi_track_key, start_track_time, end_track_time) %>%
+    summarize(track_points = sort_array(collect_list(track_points))) %>%
+  ungroup() %>%
+  sdf_persist(x = ., storage.level = "MEMORY_ONLY", name = "nested_track")
+
+# nest the trajectory data
+tbl(sc, "exploded_data") %>%
+  select(
+    caas_trajectories_key, caas_track_key, mgfi_track_key,
+    traj_time, 
+    traj_longitude, 
+    traj_latitude, 
+    traj_altitude, 
+    mean_track_est_traj_time,
+    mean_track_est_traj_altitude,
+    max_traj_time_alteration,
+    start_traj_time,
+    end_traj_time
+  ) %>%
+  sdf_distinct() %>%
+  mutate(
+    traj_time = as.integer64(traj_time),
+    traj_longitude = as.double(traj_longitude),
+    traj_latitude = as.double(traj_latitude),
+    traj_altitude = as.double(traj_altitude),
+    mean_track_est_traj_time = as.integer64(mean_track_est_traj_time),
+    mean_track_est_traj_altitude = as.double(mean_track_est_traj_altitude),
+    max_traj_time_alteration = as.double(max_traj_time_alteration),
+    start_traj_time = as.integer64(start_traj_time),
+    end_traj_time = as.integer64(end_traj_time)
+  ) %>%
+  mutate(
+    traj_points = named_struct(
+      "traj_time", traj_time,
+      "traj_longitude", traj_longitude,
+      "traj_latitude", traj_latitude,
+      "traj_altitude", traj_altitude,
+      "mean_track_est_traj_time", mean_track_est_traj_time,
+      "mean_track_est_traj_altitude", mean_track_est_traj_altitude
+    )
+  ) %>%
+  group_by(caas_trajectories_key, caas_track_key, mgfi_track_key, start_traj_time, end_traj_time) %>%
+    summarize(traj_points = sort_array(collect_list(traj_points))) %>%
+  ungroup() %>%
+  sdf_persist(x = ., storage.level = "MEMORY_ONLY", name = "nested_traj")
+
+
+# reassemble with other data about the flight
+tbl(sc, "singapore_tracks") %>%
+  select(
+    -caas_trajectory_points, -track_points
+  ) %>%
+  left_join(tbl(sc, "nested_track"), by = c("caas_trajectories_key" = "caas_trajectories_key", "mgfi_track_key" = "mgfi_track_key", "caas_track_key" = "caas_track_key")) %>%
+  left_join(tbl(sc, "nested_traj"), by = c("caas_trajectories_key" = "caas_trajectories_key", "mgfi_track_key" = "mgfi_track_key", "caas_track_key" = "caas_track_key")) %>%
+  sdf_persist(x = ., storage.level = "MEMORY_ONLY", name = "final_data")
+ 
+
+```
+
+
+
+```{r calculate_fix_crossings, paged.print=FALSE}
+
+    # ('ESPOB', 7.0, 104.5),
+    # ('PASPU', 1.9875, 104.105),
+    # ('PIBAP', 2.5064, 104.105),
+    # ('TEBUN', 1.248611, 103.265833),
+    # ('ASUNA', 0.996667, 103.165),
+    # ('REPOV', 0.273056, 104.05),
+    # ('GUNUD', 1.178333, 105.105),
+    # ('PIBAP', 2.506389, 104.105),
+    # ('ARAMA', 1.615000, 103.120000),
+    # ('TAROS', 0.700000, 102.270000),
+    # ('PARDI', -0.566667, 104.216667),
+    # ('UGEBO', 0.636944, 105.408889),
+    # ('NIXEB', 1.661944, 106.177778),
+    # ('VENUN', 1.535000, 106.230833),
+    # ('MELAS', 7.088333, 108.153333),
+    # ('DUDIS', 7.000000, 106.810000),
+    # ('ESPOB', 7.000000, 105.555000),
+    # ('IPRIX', 7.000000, 104.131667),
+    # ('TIDAR', 6.875000, 102.833333),
+    # ('NUFFA', 2.894722, 103.641667)
+    # 
+# \"VAMPO\", 0.975833, 103.423611
+
+# (\"VAMPO\", 0.975833, 103.423611)
+# (\"REMES\", 0.728333, 103.959722)
+# (\"KEXAS\", 1.171944, 104.805000)
+# (\"PASPU\", 1.987500, 104.105000)
+
+fix_list <- readr::read_csv("./data/fixes.csv")
+fix_crossing <- tibble()
+sub_fix_crossing <- tibble()
+
+for (i in 1:nrow(fix_list)) {
+  
+  dummy_fix_name <- fix_list$fix_name[i]
+  dummy_fix_lon <- fix_list$fix_lon[i]
+  dummy_fix_lat <- fix_list$fix_lat[i]
+  
+  sub_fix_crossing <- tbl(sc, "final_data") %>%
+    mutate(
+      fix_name = dummy_fix_name,
+      fix_lon  = dummy_fix_lon,
+      fix_lat  = dummy_fix_lat
+    ) %>%
+    filter(arr_airport == "WSSS") %>%
+    mutate(
+      filter_traj_points = filter(traj_points, "x -> sqrt(power(x.traj_longitude - fix_lon, 2) + power(x.traj_latitude - fix_lat, 2)) < 0.001"),
+      has_fix_in_route_expansion = array_contains(caas_trajectory_fixes, dummy_fix_name)
+    ) %>%
+    filter(size(filter_traj_points) > 0) %>%
+    mutate(
+      filter_traj_points = element_at(filter_traj_points, 1L)
+    ) %>%
+    mutate(
+      track_lon_diff = transform(track_points, "x -> x.track_longitude - fix_lon"),
+      track_lat_diff = transform(track_points, "x -> x.track_latitude - fix_lat"),
+    ) %>%
+    mutate(
+      distance_track_points = zip_with(
+        track_lon_diff,
+        track_lat_diff,
+        "(x, y) -> sqrt(power(x, 2) + power(y, 2))"
+      ),
+      filter_track_points = zip_with(
+        track_points,
+        distance_track_points,
+        "(x, y) -> named_struct('distance', y, 'track_time', x.track_time, 'track_longitude', x.track_longitude, 'track_latitude', x.track_latitude, 'track_altitude', x.track_altitude)"
+      ),
+      filter_track_points = element_at(sort_array(filter_track_points), 1L),
+    ) %>%
+    sdf_select(
+        everything(),
+        traj_fix_time = filter_traj_points.mean_track_est_traj_time,
+        traj_fix_lon = filter_traj_points.traj_longitude,
+        traj_fix_lat = filter_traj_points.traj_latitude,
+        track_fix_time = filter_track_points.track_time,
+        track_fix_lon = filter_track_points.track_longitude,
+        track_fix_lat = filter_track_points.track_latitude,
+      .drop_parents = FALSE
+    ) %>%
+    select(
+      caas_trajectories_key,
+      mgfi_track_key, 
+      caas_track_key,
+      callsign,
+      dep_airport,
+      dep_airport_runway_id,
+      arr_airport,
+      arr_airport_runway_id,
+      aircraft_type,
+      caas_fp_icao_route_string,
+      fix_name,
+      has_fix_in_route_expansion,
+      traj_fix_time,
+      traj_fix_lon,
+      traj_fix_lat,
+      track_fix_time,
+      track_fix_lon,
+      track_fix_lat
+    ) %>% 
+    collect()
+  
+  fix_crossing <- bind_rows(fix_crossing, sub_fix_crossing)
+
+}
+
+fix_crossing %>%
+  arrange(fix_name, traj_fix_time) %>%
+  readr::write_csv(x = ., na = "", file = glue::glue("sample_fix_crossings_{params$month_date}.csv"))
+  
+
+```
+
+
+## Spark Disconnect
+
+```{r spark_disconnect, include=TRUE}
+
+if (exists("sc")) spark_disconnect(sc)
+
+```
+
+
+```{r}
+
+Sys.time()
+
+```
+
+
+
+

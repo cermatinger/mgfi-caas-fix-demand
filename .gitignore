@@ -1,0 +1,14 @@
+.Rproj.user/
+ad_hoc/
+ad_hoc_data/
+output/
+ad_hoc_analysis/
+ad_hoc_python_notebooks/
+data/
+run_scripts/
+.ipynb_checkpoints/
+python_notebooks/.ipynb_checkpoints/
+metastore_db/*
+metastore_db
+*.html
+*.log

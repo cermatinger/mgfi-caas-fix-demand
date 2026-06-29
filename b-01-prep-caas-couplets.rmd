@@ -1,0 +1,1139 @@
+---
+author: "Chris Ermatinger"
+title: "Build flight couplets from MGFI and CAAS data"
+output: html_document
+date: "2023-11-16"
+params:
+  date_start: "2025-07-03"
+  date_end: "2025-07-04"
+  track_type: "fr24"
+  project_root: "hdfs:///project/CWIF/"
+  root_mgfi_fr24: "hbase://cdp1-ha/mgfi:3.1.1" 
+  root_mgfi_aireon: "hbase://cdp1-ha/mgfi:caas-3.1.3-aireon"
+  root_mgfi_caas: "hbase://cdp1-ha/mgfi:caas-3.1"  
+  output_subdirectory_fr24: "/fr24_ThreadedTrack/flight_couplets/"
+  cluster: "cdp1"
+  write_output: TRUE
+  num_executors: 200
+  num_partitions: 1200
+  default_shuffle_partitions: 600
+  executor_memory: "28g"
+---
+
+## Set up
+
+```{r setup, include=TRUE, message=FALSE}
+
+Sys.time()
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load libraries
+library(dplyr)
+library(sparklyr.cit)
+#library(sparklyr.caasd)
+library(caasddb)
+library(tdp.api)
+library(tidyverse)
+library(sparklyr)
+library(data.table)
+library(cda.api)
+library(lubridate)
+library(ggplot2)
+library(sparklyr.udfs)
+library(sparklyr.nested)
+library(sparklyr.datetime)
+
+# set timezone
+Sys.setenv("TZ" = "UTC")
+
+# load schema functions from ./functions directory
+source("functions/schema/airspace_assign_schema.R", local = environment())
+source("functions/schema/fused_schedule_schema.R", local = environment())
+source("functions/schema/airport_runway_assign_schema.R", local = environment())
+source("functions/schema/threaded_track_schema.R", local = environment())
+source("functions/schema/flight_plan_trajectory.R", local = environment())
+
+```
+
+## Set parameters for data pull
+
+```{r data_pull_parameters, include=TRUE}
+
+# directory structure
+hdfs_project_root <- params$project_root
+
+if(params$track_type == "fr24") {
+  input_mgfi_track_root <- params$root_mgfi_fr24
+  input_caas_track_root <- params$root_mgfi_caas
+  input_traj_root <- params$root_mgfi_caas
+  output_subdirectory <- params$output_subdirectory_fr24
+} else {
+  input_mgfi_track_root <- params$root_mgfi_aireon
+  input_caas_track_root <- params$root_mgfi_caas
+  input_traj_root <- params$root_mgfi_caas
+  output_subdirectory <- params$output_subdirectory_aireon
+}
+
+# set datestamps and timestamps to cover one month based on the input date
+month_start <- lubridate::ymd(as.character(params$date_start))
+month_end <- lubridate::ymd(as.character(params$date_end)) - days(1)
+#month_end   <- month_start + months(1) - days(1)
+
+
+# add buffer days to the query pulls to ensure we include active flights in the data cutoffs
+outer_start_date <- format(month_start - days(3), "%Y%m%d")
+outer_end_date   <- format(month_end + days(3), "%Y%m%d")
+inner_start_date <- format(month_start - days(2), "%Y%m%d")
+inner_end_date   <- format(month_end + days(2), "%Y%m%d")
+
+# convert to millisecond epochs
+st <- to_unix_time(lubridate::ymd(outer_start_date))
+et <- to_unix_time(lubridate::ymd(outer_end_date))
+
+# ensure the data will have 30 minutes +/- surrounding the month
+st_schedule <- to_unix_time(month_start) - 1800000
+et_schedule <- to_unix_time(month_end) + 1800000
+
+# study area lat/lon
+min_longitude_extent <- 90
+max_longitude_extent <- 126
+min_latitude_extent  <- -10
+max_latitude_extent  <- 14
+
+```
+
+## Spark connection
+
+```{r set_spark_connection, include=TRUE}
+
+# Set spark connection
+# sparklyr.cit::use_hdp1_cluster()
+# 
+# sc <- spark_connect_onprem(
+#   spark_home = "/devel/data_access/software/tdp-jupyter.bak/spark",
+#   spark_conf_dir = "/devel/data_access/software/tdp-jupyter.bak/spark/conf",
+#   #spark_home = "/devel/data_access/software/tdp-jupyter/spark",
+#   #spark_home = "/devel/data_access/software/tdp-jupyter/conf/spark/hdp1-cluster",
+#   spark_configs = list(
+#     spark.yarn.archive = "hdfs:///user/data_access_prod/tdp-jupyter/spark-3.3.0/spark-libs-3.3.0.jar",
+#     spark.sql.session.timeZone = "UTC",
+#     spark.driver.extraJavaOptions = "-Duser.timezone=UTC",
+#     spark.executor.extraJavaOptions = "-Duser.timezone=UTC"
+#   ),
+#   default_shuffle_partitions = 5000,
+#   executors = params$num_executors,
+#   executor_cores = 5,
+#   executor_memory = "24g",
+#   queue = "spark",
+#   app_name = "singapore_MGFICAAS_merge"
+# )
+
+# sc <- get_spark_session(
+#   spark_home = "/devel/data_access/software/tdp-jupyter/spark",
+#   spark_configs = list(
+#     spark.yarn.archive = "hdfs:///user/data_access_prod/tdp-jupyter/spark-3.3.0/spark-libs-3.3.0.jar",
+#     spark.sql.session.timeZone = "UTC",
+#     spark.driver.extraJavaOptions = "-Duser.timezone=UTC",
+#     spark.executor.extraJavaOptions = "-Duser.timezone=UTC"
+#   ),
+#   default_shuffle_partitions = 5000,
+#   executors = params$num_executors,
+#   executor_cores = 5,
+#   executor_memory = "24g",
+#   queue = "spark",
+#   app_name = "singapore_MGFICAAS_merge"
+# )
+
+
+if (params$cluster == "cdp1") {
+  
+  # connect to CDP1 cluster
+  sparklyr.cit::use_cdp1_cluster()
+  
+  # Set spark connection
+  sc <- spark_connect_onprem(
+    spark_configs = list(
+      spark.yarn.archive = "hdfs:////user/data_access_prod/tdp-jupyter/spark-3.5.1/spark-libs-3.5.1.jar",
+      spark.executor.memoryOverhead = "8g",
+      spark.sql.objectHashAggregate.sortBased.fallbackThreshold = 256,
+      spark.sql.autoBroadcastJoinThreshold = -1,
+      spark.sql.session.timeZone = "UTC",
+      spark.driver.memory = "50g",
+      spark.driver.extraJavaOptions = "-Duser.timezone=UTC",
+      spark.executor.extraJavaOptions = "-Duser.timezone=UTC"
+    ),
+    default_shuffle_partitions = params$default_shuffle_partitions,
+    executors = params$num_executors,
+    executor_cores = 3,
+    executor_memory = params$executor_memory,
+    queue = "root.standard.spark",
+    app_name = "singapore_MGFICAAS_merge"
+  )
+} else if (params$cluster == "hdp1") {
+  # connect to HDP1 cluster
+  library(clusterconf.hdp1)
+  sparklyr.cit::use_hdp1_cluster()
+  
+  # Set spark connection
+  sc <- spark_connect_onprem(
+    spark_configs = list(
+      spark.yarn.archive = "hdfs:////user/data_access_prod/tdp-jupyter-dev/spark-3.5.1/spark-libs-3.5.1.jar",
+      spark.executor.memoryOverhead = "8g",
+      spark.sql.objectHashAggregate.sortBased.fallbackThreshold = 256,
+      spark.sql.autoBroadcastJoinThreshold = -1,
+      spark.sql.session.timeZone = "UTC",
+      spark.driver.memory = "50g",
+      spark.driver.extraJavaOptions = "-Duser.timezone=UTC",
+      spark.executor.extraJavaOptions = "-Duser.timezone=UTC",
+      spark.driver.extraClassPath = "/devel/data_access/services/spark/3.3.0/jars/ojdbc8.jar", 
+      spark.executor.extraClassPath = "/devel/data_access/services/spark/3.3.0/jars/ojdbc8.jar"
+    ),
+    default_shuffle_partitions = params$default_shuffle_partitions,
+    executors = params$num_executors,
+    executor_cores = 3,
+    executor_memory = params$executor_memory,
+    queue = "spark",
+    app_name = "singapore_MGFICAAS_merge"
+  )
+} else {
+  sc <- NULL
+}
+
+```
+
+
+## MGFI Flight Track Identifiers
+
+1. Read in airport runway assignments for departures and arrivals. 
+2. Join the runway assignments to the threaded track data.
+3. Join the runway assignments and threaded track data to the fused schedule. This will allow joining with the trajectory.
+4. Filter for just those flights departing or arriving WSSL or WSSS
+
+```{r mgfi_track_id, include=TRUE, paged.print=FALSE}
+
+
+# Read in flight track keys and departure airports and times
+spark_read_cda(
+    sc, 
+    data_type = "AirportRunwayAssignment",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED", "DEPARTURE"),
+    schema = get_airport_runway_assign_schema(sc),
+    input_root = input_mgfi_track_root
+  ) %>%
+  sdf_unnest(pt) %>%
+  select(
+    mgfi_track_key = track_key, 
+    mgfi_ara_actual_departure_time = time,
+    mgfi_ara_actual_departure_airport = airport_id_icao,
+    mgfi_ara_actual_departure_runway_id = runway_id
+  ) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mgfi_dep_airport")
+
+
+# Read in flight track keys and arrival airports and times
+spark_read_cda(
+    sc, 
+    data_type = "AirportRunwayAssignment",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED", "ARRIVAL"),
+    schema = get_airport_runway_assign_schema(sc),
+    input_root = input_mgfi_track_root
+  ) %>%
+  sdf_unnest(pt) %>%
+  select(
+    mgfi_track_key = track_key, 
+    mgfi_ara_actual_arrival_time = time,
+    mgfi_ara_actual_arrival_airport = airport_id_icao,
+    mgfi_ara_actual_arrival_runway_id = runway_id
+  ) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mgfi_arr_airport")
+
+
+# Join arrival and departure info to the ThreadedTrack data
+spark_read_cda(
+    sc, 
+    data_type = "ThreadedTrack",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED"),
+    schema = get_threaded_track_schema(sc),
+    input_root = input_mgfi_track_root
+  ) %>%
+  select(
+    mgfi_track_key = primary_key,
+    callsign,
+    start_time,
+    end_time,
+    mode_s_code
+  ) %>%
+  left_join(tbl(sc, "mgfi_dep_airport"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  left_join(tbl(sc, "mgfi_arr_airport"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  select(
+    mgfi_track_key,
+    mgfi_tt_callsign = callsign,
+    mgfi_tt_start_time = start_time,
+    mgfi_tt_end_time = end_time,
+    mgfi_tt_mode_s_code = mode_s_code,
+    mgfi_ara_actual_departure_time,
+    mgfi_ara_actual_arrival_time,
+    mgfi_ara_actual_departure_airport,
+    mgfi_ara_actual_arrival_airport,
+    mgfi_ara_actual_departure_runway_id,
+    mgfi_ara_actual_arrival_runway_id
+  ) %>%
+  #filter(mgfi_actual_departure_airport %in% c("WSSS", "WSSL") | mgfi_actual_arrival_airport %in% c("WSSS", "WSSL")) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mgfi_threaded_track")
+
+
+# Join fused schedule info to the threaded track
+spark_read_cda(
+    sc, 
+    data_type = "FusedSchedule",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED"),
+    schema = get_fused_schedule_schema(sc),
+    input_root = input_mgfi_track_root
+  ) %>%
+  select(
+    mgfi_schedule_key = primary_key,
+    mgfi_track_key = track_key,
+    mgfi_fs_reported_callsign = reported_callsign,
+    mgfi_fs_icao_dep_apt = icao_dep_apt,
+    mgfi_fs_icao_arr_apt = icao_arr_apt,
+    mgfi_fs_iata_dep_apt = iata_dep_apt,
+    mgfi_fs_iata_arr_apt = iata_arr_apt,
+    mgfi_fs_icao_carrier_code = icao_carrier_code,
+    mgfi_fs_scheduled_departure_time = scheduled_departure_time,
+    mgfi_fs_scheduled_arrival_time = scheduled_arrival_time
+  ) %>%
+  right_join(tbl(sc, "mgfi_threaded_track"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  
+  mutate(mgfi_callsign = coalesce(mgfi_tt_callsign, mgfi_fs_reported_callsign)) %>%
+  
+  # nothing completely contained in the Americas
+  filter(
+    !(str_sub(mgfi_ara_actual_departure_airport, 1L, 1L) %in% c("K", "M", "C", "S", "T", "B") & 
+        str_sub(mgfi_ara_actual_arrival_airport, 1L, 1L) %in% c("K", "M", "C", "S", "T", "B")) &
+      nchar(mgfi_ara_actual_departure_airport) == 4 &
+      nchar(mgfi_ara_actual_arrival_airport) == 4
+  ) %>%
+  
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mgfi_schedule_threaded_track")
+
+```
+
+## MGFI-CAAS Flight Track Identifiers
+
+1. Read in airport runway assignments for departures and arrivals. 
+2. Join the runway assignments to the threaded track data.
+3. Join the runway assignments and threaded track data to the fused schedule. This will allow joining with the trajectory.
+4. Filter for just those flights departing or arriving WSSL or WSSS
+
+```{r caas_track_id, include=TRUE, paged.print=FALSE}
+
+
+# Read in flight track keys and departure airports and times
+spark_read_cda(
+    sc, 
+    data_type = "AirportRunwayAssignment",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED", "DEPARTURE"),
+    schema = get_airport_runway_assign_schema(sc),
+    input_root = input_caas_track_root
+  ) %>%
+  sdf_unnest(pt) %>%
+  select(
+    caas_track_key = track_key, 
+    caas_ara_actual_departure_time = time,
+    caas_ara_actual_departure_airport = airport_id_icao,
+    caas_ara_actual_departure_runway_id = runway_id
+  ) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_dep_airport")
+
+
+# Read in flight track keys and arrival airports and times
+spark_read_cda(
+    sc, 
+    data_type = "AirportRunwayAssignment",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED", "ARRIVAL"),
+    schema = get_airport_runway_assign_schema(sc),
+    input_root = input_caas_track_root
+  ) %>%
+  sdf_unnest(pt) %>%
+  select(
+    caas_track_key = track_key, 
+    caas_ara_actual_arrival_time = time,
+    caas_ara_actual_arrival_airport = airport_id_icao,
+    caas_ara_actual_arrival_runway_id = runway_id
+  ) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_arr_airport")
+
+
+# Join arrival and departure info to the ThreadedTrack data
+spark_read_cda(
+    sc, 
+    data_type = "ThreadedTrack",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED"),
+    schema = get_threaded_track_schema(sc),
+    input_root = input_caas_track_root,
+    ensure_consistent = FALSE
+  ) %>%
+  select(
+    caas_track_key = primary_key,
+    callsign,
+    start_time,
+    end_time,
+    mode_s_code
+  ) %>%
+  left_join(tbl(sc, "caas_dep_airport"), by = c("caas_track_key" = "caas_track_key")) %>%
+  left_join(tbl(sc, "caas_arr_airport"), by = c("caas_track_key" = "caas_track_key")) %>%
+  select(
+    caas_track_key,
+    caas_tt_callsign = callsign,
+    caas_tt_start_time = start_time,
+    caas_tt_end_time = end_time,
+    caas_tt_mode_s_code = mode_s_code,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id
+  ) %>%
+
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_threaded_track")
+
+
+# Join fused schedule info to the threaded track
+spark_read_cda(
+    sc, 
+    data_type = "FusedSchedule",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED"),
+    schema = get_fused_schedule_schema(sc),
+    input_root = input_caas_track_root
+  ) %>%
+  select(
+    caas_schedule_key = primary_key,
+    caas_track_key = track_key,
+    caas_fs_reported_callsign = reported_callsign,
+    caas_fs_icao_dep_apt = icao_dep_apt,
+    caas_fs_icao_arr_apt = icao_arr_apt,
+    caas_fs_iata_dep_apt = iata_dep_apt,
+    caas_fs_iata_arr_apt = iata_arr_apt,
+    caas_fs_icao_carrier_code = icao_carrier_code,
+    caas_fs_scheduled_departure_time = scheduled_departure_time,
+    caas_fs_scheduled_arrival_time = scheduled_arrival_time
+  ) %>%
+  right_join(tbl(sc, "caas_threaded_track"), by = c("caas_track_key" = "caas_track_key")) %>%
+  
+  mutate(caas_callsign = coalesce(caas_tt_callsign, caas_fs_reported_callsign)) %>%
+  
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_schedule_threaded_track")
+
+```
+
+## CAAS Flight Trajectory Identifiers
+
+1. Read in flight plan trajectory identifiers. 
+2. Read in flight plan identifiers. (Which is different from #1)
+3. Join flight plan and flight plan trajectory identifiers.
+4. Read in fused flight plan data
+5. Join flight plan, flight plan trajectory, fused flight plan, runway assignments, threaded track, and fused schedule.
+6. Filter for just those flights departing or arriving WSSL or WSSS
+
+```{r caas_trajectory_id, include=TRUE, paged.print=FALSE}
+
+# Pull Flight Plan Trajectories and add flight plan identification information.
+spark_read_cda(
+    sc, 
+    data_type = "FlightPlanTrajectories",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    schema = get_fp_traj_schema(sc),
+    input_root = input_traj_root
+  ) %>%
+  select(
+    caas_trajectories_key = primary_key,
+    caas_flight_plan_key = flight_plan_key
+  ) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_flight_plan_trajectory")
+
+
+# Pull Flight Plans and add flight plan identification information.
+spark_read_cda(
+    sc, 
+    data_type = "FlightPlanSingapore",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    input_root = input_traj_root
+  ) %>%
+  rename(caas_flight_plan_key = primary_key) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_flight_plan")
+
+# Combine Flight Plan Trajectories with Flight Plans
+tbl(sc, "caas_flight_plan_trajectory") %>%
+  left_join(
+    tbl(sc, "caas_flight_plan"), 
+    by = c("caas_flight_plan_key" = "caas_flight_plan_key")
+  ) %>%
+  mutate(first_fp = element_at(flight_plans, 1L)) %>%
+  sdf_select(
+    caas_trajectories_key, 
+    caas_flight_plan_key,
+    caas_fp_callsign = callsign,
+    caas_fp_icao_route_string = first_fp.icao_route_string,
+    caas_fp_icao_dep_apt = actual_departure_airport,
+    caas_fp_icao_arr_apt = actual_arrival_airport,
+    caas_fp_actual_departure_time = actual_departure_time,
+    caas_fp_actual_arrival_time = actual_arrival_time,
+    caas_fp_aircraft_type = aircraft_type
+  ) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_flight_plan_and_trajectory")
+
+
+# Combine Pull mapping of track_key, flight plan key, and trajectories key
+spark_read_cda(
+    sc, 
+    data_type = "FusedFlightPlan",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED"),
+    input_root = input_traj_root,
+    ensure_consistent = FALSE
+  ) %>%
+  select(
+    caas_ffp_key = primary_key,
+    caas_track_key = track_key,
+    caas_flight_plan_key = flight_plan_key,
+    caas_trajectories_key = trajectories_key
+  ) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "caas_flight_plan_and_trajectory_track")
+
+
+# Combine for a final trajectory keys mapping
+tbl(sc, "caas_flight_plan_and_trajectory") %>%
+  left_join(
+    tbl(sc, "caas_flight_plan_and_trajectory_track"), 
+    by = c("caas_trajectories_key" = "caas_trajectories_key", "caas_flight_plan_key" = "caas_flight_plan_key")
+  ) %>%
+  left_join(
+    tbl(sc, "caas_schedule_threaded_track"), 
+    by = c("caas_track_key" = "caas_track_key")
+  ) %>%
+  #filter(caas_actual_departure_airport %in% c("WSSS", "WSSL") | caas_actual_arrival_airport %in% c("WSSS", "WSSL")) %>%
+  select(
+    caas_schedule_key,
+    caas_track_key,
+    caas_flight_plan_key,
+    caas_trajectories_key,
+    #mgfi_schedule_key,
+    #mgfi_track_key,
+    caas_callsign,
+    caas_fp_callsign,
+    caas_fp_icao_route_string,
+    caas_fp_icao_dep_apt,
+    caas_fp_icao_arr_apt,
+    caas_fs_icao_carrier_code,
+    caas_fs_icao_dep_apt,
+    caas_fs_icao_arr_apt,
+    caas_fs_scheduled_departure_time,
+    caas_fs_scheduled_arrival_time,
+    caas_tt_mode_s_code,
+    caas_tt_start_time,
+    caas_tt_end_time,
+    caas_fp_actual_departure_time,
+    caas_fp_actual_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    caas_fp_aircraft_type
+  ) %>%
+  mutate(
+    singapore_departure_time = if_else(
+      caas_ara_actual_departure_airport %in% c("WSSS", "WSSL"),
+      coalesce(caas_ara_actual_departure_time, caas_fs_scheduled_departure_time),
+      NA),
+    singapore_arrival_time = if_else(
+      caas_ara_actual_arrival_airport %in% c("WSSS", "WSSL"),
+      coalesce(caas_ara_actual_arrival_time, caas_fs_scheduled_arrival_time),
+      NA),
+    singpore_op_time = coalesce(singapore_departure_time, singapore_arrival_time),
+    op_date = as.Date(
+      date_trunc(
+        "DAY", timestamp_millis(singpore_op_time)
+      )
+    ),
+    op_year = date_format(op_date, "yyyy"),
+    op_month = date_format(op_date, "MM"),
+    op_day = date_format(op_date, "dd")
+  ) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "flight_identifiers")
+
+```
+
+## Join MGFI data for overflights with MGFI-CAAS identifiers
+
+TODO: add some text on what is happening
+
+## Schedule to schedule
+
+```{r join_mgfi_and_caas_sched_to_sched, include=TRUE, paged.print=FALSE}
+
+# match CAAS sched data to MGFI sched data
+
+tbl(sc, "flight_identifiers") %>%
+  inner_join(
+    tbl(sc, "mgfi_schedule_threaded_track"),
+    sql_on = 
+    "LHS.caas_callsign = RHS.mgfi_callsign AND 
+     LHS.caas_fs_icao_dep_apt = RHS.mgfi_fs_icao_dep_apt AND
+     LHS.caas_fs_icao_arr_apt = RHS.mgfi_fs_icao_arr_apt AND 
+     (ABS(LHS.caas_fs_scheduled_departure_time - RHS.mgfi_fs_scheduled_departure_time) <  1800000 OR
+      ABS(LHS.caas_fs_scheduled_arrival_time - RHS.mgfi_fs_scheduled_arrival_time) < 1800000)"
+  ) %>%
+  select(
+    caas_schedule_key,
+    caas_track_key,
+    caas_flight_plan_key,
+    caas_trajectories_key,
+    mgfi_schedule_key,
+    mgfi_track_key,
+    caas_callsign,
+    caas_fp_callsign,
+    caas_fp_icao_route_string,
+    mgfi_fs_icao_dep_apt,
+    mgfi_fs_icao_arr_apt,
+    mgfi_fs_icao_carrier_code,
+    mgfi_fs_scheduled_departure_time,
+    mgfi_fs_scheduled_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    mgfi_ara_actual_departure_airport,
+    mgfi_ara_actual_arrival_airport,
+    mgfi_ara_actual_departure_time,
+    mgfi_ara_actual_arrival_time,
+    mgfi_tt_start_time,
+    mgfi_tt_end_time,
+    caas_tt_start_time,
+    caas_tt_end_time,
+    caas_fp_aircraft_type,
+    caas_tt_mode_s_code,
+    mgfi_tt_mode_s_code
+  ) %>% 
+  mutate(join_type = "CaasFusedSchedule-to-MgfiFusedSchedule") %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "sched_match_id")
+
+
+tbl(sc, "flight_identifiers") %>%
+  anti_join(tbl(sc, "sched_match_id"), by = c("caas_trajectories_key" = "caas_trajectories_key")) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "fi_rem_1")
+
+tbl(sc, "mgfi_schedule_threaded_track") %>%
+  anti_join(tbl(sc, "sched_match_id"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mt_rem_1")
+
+
+
+```
+
+## CaasTT to MgfiTT
+
+```{r join_mgfi_and_caas_tt_to_tt, include=TRUE, paged.print=FALSE}
+
+# match CAAS sched data to MGFI sched data
+
+tbl(sc, "fi_rem_1") %>%
+  inner_join(
+    tbl(sc, "mt_rem_1"),
+    sql_on = 
+    "(LHS.caas_callsign = RHS.mgfi_callsign OR
+      LHS.caas_fp_callsign = RHS.mgfi_callsign) AND 
+     LHS.caas_ara_actual_departure_airport = RHS.mgfi_ara_actual_departure_airport AND
+     LHS.caas_ara_actual_departure_airport = RHS.mgfi_ara_actual_arrival_airport AND 
+     (ABS(LHS.caas_ara_actual_departure_time - RHS.mgfi_ara_actual_departure_time) < 1800000 OR
+      ABS(LHS.caas_ara_actual_arrival_time - RHS.mgfi_ara_actual_arrival_time) < 1800000)"
+  ) %>%
+  select(
+    caas_schedule_key,
+    caas_track_key,
+    caas_flight_plan_key,
+    caas_trajectories_key,
+    mgfi_schedule_key,
+    mgfi_track_key,
+    caas_callsign,
+    caas_fp_callsign,
+    caas_fp_icao_route_string,
+    mgfi_fs_icao_dep_apt,
+    mgfi_fs_icao_arr_apt,
+    mgfi_fs_icao_carrier_code,
+    mgfi_fs_scheduled_departure_time,
+    mgfi_fs_scheduled_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    mgfi_ara_actual_departure_airport,
+    mgfi_ara_actual_arrival_airport,
+    mgfi_ara_actual_departure_time,
+    mgfi_ara_actual_arrival_time,
+    mgfi_tt_start_time,
+    mgfi_tt_end_time,
+    caas_tt_start_time,
+    caas_tt_end_time,
+    caas_fp_aircraft_type,
+    caas_tt_mode_s_code,
+    mgfi_tt_mode_s_code
+  ) %>%  
+  mutate(join_type = "CaasThreadedTrack-to-MgfiThreadedTrack-Departure-Arrival") %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "actual_and_actual_match_id")
+
+
+tbl(sc, "fi_rem_1") %>%
+  anti_join(tbl(sc, "actual_and_actual_match_id"), by = c("caas_trajectories_key" = "caas_trajectories_key")) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "fi_rem_2")
+
+tbl(sc, "mt_rem_1") %>%
+  anti_join(tbl(sc, "actual_and_actual_match_id"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mt_rem_2")
+
+
+
+```
+
+## CassFP to MGFISched
+
+```{r join_mgfi_and_caas_sched_to_fp, include=TRUE, paged.print=FALSE}
+
+# match CAAS sched data to MGFI sched data actual operational times
+
+tbl(sc, "fi_rem_2") %>%
+  inner_join(
+    tbl(sc, "mt_rem_2"),
+    sql_on = 
+    "(LHS.caas_callsign = RHS.mgfi_callsign OR
+      LHS.caas_fp_callsign = RHS.mgfi_callsign) AND
+     LHS.caas_fp_icao_dep_apt = RHS.mgfi_fs_icao_dep_apt AND
+     LHS.caas_fp_icao_arr_apt = RHS.mgfi_fs_icao_arr_apt AND 
+     (ABS(LHS.caas_fp_actual_departure_time - RHS.mgfi_ara_actual_departure_time) < 1800000 OR
+      ABS(LHS.caas_fp_actual_arrival_time - RHS.mgfi_ara_actual_arrival_time) < 1800000)"
+  ) %>%
+  select(
+    caas_schedule_key,
+    caas_track_key,
+    caas_flight_plan_key,
+    caas_trajectories_key,
+    mgfi_schedule_key,
+    mgfi_track_key,
+    caas_callsign,
+    caas_fp_callsign,
+    caas_fp_icao_route_string,
+    mgfi_fs_icao_dep_apt,
+    mgfi_fs_icao_arr_apt,
+    mgfi_fs_icao_carrier_code,
+    mgfi_fs_scheduled_departure_time,
+    mgfi_fs_scheduled_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    mgfi_ara_actual_departure_airport,
+    mgfi_ara_actual_arrival_airport,
+    mgfi_ara_actual_departure_time,
+    mgfi_ara_actual_arrival_time,
+    mgfi_tt_start_time,
+    mgfi_tt_end_time,
+    caas_tt_start_time,
+    caas_tt_end_time,
+    caas_fp_aircraft_type,
+    caas_tt_mode_s_code,
+    mgfi_tt_mode_s_code
+  ) %>%  
+  mutate(join_type = "CaasFlightPlan-to-MgfiFusedSchedule-Departure-Arrival") %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "sched_and_actual_match_id")
+
+
+tbl(sc, "fi_rem_2") %>%
+  anti_join(tbl(sc, "sched_and_actual_match_id"), by = c("caas_trajectories_key" = "caas_trajectories_key")) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "fi_rem_3")
+
+tbl(sc, "mt_rem_2") %>%
+  anti_join(tbl(sc, "sched_and_actual_match_id"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mt_rem_3")
+
+
+
+```
+
+## CassFP to ActualTTMGFI
+
+```{r join_mgfi_and_caas_tt_to_fp, include=TRUE, paged.print=FALSE}
+
+# match CAAS sched data to MGFI sched data
+
+tbl(sc, "fi_rem_3") %>%
+  inner_join(
+    tbl(sc, "mt_rem_3"),
+    sql_on = 
+    "LHS.caas_fp_callsign = RHS.mgfi_callsign AND 
+     LHS.caas_fp_icao_dep_apt = RHS.mgfi_ara_actual_departure_airport AND
+     LHS.caas_fp_icao_arr_apt = RHS.mgfi_ara_actual_arrival_airport AND 
+     (ABS(LHS.caas_fp_actual_departure_time - RHS.mgfi_ara_actual_departure_time) < 1800000 OR
+      ABS(LHS.caas_fp_actual_arrival_time - RHS.mgfi_ara_actual_arrival_time) < 1800000)"
+  ) %>%
+  select(
+    caas_schedule_key,
+    caas_track_key,
+    caas_flight_plan_key,
+    caas_trajectories_key,
+    mgfi_schedule_key,
+    mgfi_track_key,
+    caas_callsign,
+    caas_fp_callsign,
+    caas_fp_icao_route_string,
+    mgfi_fs_icao_dep_apt,
+    mgfi_fs_icao_arr_apt,
+    mgfi_fs_icao_carrier_code,
+    mgfi_fs_scheduled_departure_time,
+    mgfi_fs_scheduled_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    mgfi_ara_actual_departure_airport,
+    mgfi_ara_actual_arrival_airport,
+    mgfi_ara_actual_departure_time,
+    mgfi_ara_actual_arrival_time,
+    mgfi_tt_start_time,
+    mgfi_tt_end_time,
+    caas_tt_start_time,
+    caas_tt_end_time,
+    caas_fp_aircraft_type,
+    caas_tt_mode_s_code,
+    mgfi_tt_mode_s_code
+  ) %>%  
+  mutate(join_type = "CaasFlightPlan-to-MgfiThreadedTrack-Departure-Arrival") %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "fp_and_actual_match_id")
+
+
+tbl(sc, "fi_rem_3") %>%
+  anti_join(tbl(sc, "fp_and_actual_match_id"), by = c("caas_trajectories_key" = "caas_trajectories_key")) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "fi_rem_4")
+
+tbl(sc, "mt_rem_3") %>%
+  anti_join(tbl(sc, "fp_and_actual_match_id"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mt_rem_4")
+
+
+
+```
+
+
+
+
+## CaasMode-S to MgfiMode-S
+
+```{r join_mgfi_and_caas_mode_s_to_mode_s, include=TRUE, paged.print=FALSE}
+
+# match CAAS sched data to MGFI sched data
+
+tbl(sc, "fi_rem_4") %>%
+  inner_join(
+    tbl(sc, "mt_rem_4"),
+    sql_on = 
+    "LHS.caas_callsign = RHS.mgfi_callsign AND 
+     LHS.caas_tt_mode_s_code = RHS.mgfi_tt_mode_s_code AND
+     ((LHS.caas_ara_actual_departure_airport = RHS.mgfi_ara_actual_departure_airport AND
+       ABS(LHS.caas_ara_actual_departure_time - RHS.mgfi_ara_actual_departure_time) < 1800000) OR
+      (LHS.caas_ara_actual_arrival_airport = RHS.mgfi_ara_actual_arrival_airport AND
+       ABS(LHS.caas_ara_actual_arrival_time - RHS.mgfi_ara_actual_arrival_time) < 1800000))"
+  ) %>%
+  select(
+    caas_schedule_key,
+    caas_track_key,
+    caas_flight_plan_key,
+    caas_trajectories_key,
+    mgfi_schedule_key,
+    mgfi_track_key,
+    caas_callsign,
+    caas_fp_callsign,
+    caas_fp_icao_route_string,
+    mgfi_fs_icao_dep_apt,
+    mgfi_fs_icao_arr_apt,
+    mgfi_fs_icao_carrier_code,
+    mgfi_fs_scheduled_departure_time,
+    mgfi_fs_scheduled_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    mgfi_ara_actual_departure_airport,
+    mgfi_ara_actual_arrival_airport,
+    mgfi_ara_actual_departure_time,
+    mgfi_ara_actual_arrival_time,
+    mgfi_tt_start_time,
+    mgfi_tt_end_time,
+    caas_tt_start_time,
+    caas_tt_end_time,
+    caas_fp_aircraft_type,
+    caas_tt_mode_s_code,
+    mgfi_tt_mode_s_code
+  ) %>%  
+  mutate(join_type = "CaasModeSCode-to-MgfiModeSCode") %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mode_s_and_mode_s_match_id")
+
+
+tbl(sc, "fi_rem_4") %>%
+  anti_join(tbl(sc, "mode_s_and_mode_s_match_id"), by = c("caas_trajectories_key" = "caas_trajectories_key")) %>%
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "fi_rem_5")
+
+tbl(sc, "mt_rem_4") %>%
+  anti_join(tbl(sc, "mode_s_and_mode_s_match_id"), by = c("mgfi_track_key" = "mgfi_track_key")) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "mt_rem_5")
+
+
+
+```
+
+## Combine all matched records
+
+```{r combine, include=TRUE, paged.print=FALSE}
+
+tbl(sc, "fi_rem_5") %>%
+  mutate(
+    mgfi_schedule_key = NA,
+    mgfi_track_key = NA,
+    mgfi_fs_icao_dep_apt = NA,
+    mgfi_fs_icao_arr_apt = NA,
+    mgfi_fs_icao_carrier_code = NA,
+    mgfi_fs_scheduled_departure_time = NA,
+    mgfi_fs_scheduled_arrival_time = NA,
+    mgfi_ara_actual_departure_airport = NA,
+    mgfi_ara_actual_arrival_airport = NA,
+    mgfi_ara_actual_departure_time = NA,
+    mgfi_ara_actual_arrival_time = NA,
+    mgfi_tt_start_time = NA,
+    mgfi_tt_end_time = NA,
+    mgfi_tt_mode_s_code = NA
+  ) %>%
+  select(
+    caas_schedule_key,
+    caas_track_key,
+    caas_flight_plan_key,
+    caas_trajectories_key,
+    mgfi_schedule_key,
+    mgfi_track_key,
+    caas_callsign,
+    caas_fp_callsign,
+    caas_fp_icao_route_string,
+    mgfi_fs_icao_dep_apt,
+    mgfi_fs_icao_arr_apt,
+    mgfi_fs_icao_carrier_code,
+    mgfi_fs_scheduled_departure_time,
+    mgfi_fs_scheduled_arrival_time,
+    caas_ara_actual_departure_airport,
+    caas_ara_actual_arrival_airport,
+    caas_ara_actual_departure_runway_id,
+    caas_ara_actual_arrival_runway_id,
+    caas_ara_actual_departure_time,
+    caas_ara_actual_arrival_time,
+    mgfi_ara_actual_departure_airport,
+    mgfi_ara_actual_arrival_airport,
+    mgfi_ara_actual_departure_time,
+    mgfi_ara_actual_arrival_time,
+    mgfi_tt_start_time,
+    mgfi_tt_end_time,
+    caas_tt_start_time,
+    caas_tt_end_time,
+    caas_fp_aircraft_type,
+    caas_tt_mode_s_code,
+    mgfi_tt_mode_s_code
+  ) %>% 
+  sdf_repartition(x = ., partitions = 1L) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "flight_identifiers_remainder")
+
+sdf_bind_rows(
+    tbl(sc, "flight_identifiers_remainder"),
+    tbl(sc, "sched_match_id"),
+    tbl(sc, "actual_and_actual_match_id"),
+    tbl(sc, "sched_and_actual_match_id"),
+    tbl(sc, "fp_and_actual_match_id"),
+    tbl(sc, "mode_s_and_mode_s_match_id")
+  ) %>%
+  mutate(salt_key = sql(glue::glue("ROUND(RAND(1) * ({params$num_partitions} - 1))"))) %>%
+  sdf_repartition(., partitions = params$num_partitions, partition_by = c("salt_key")) %>%
+  sdf_persist(., storage.level = "MEMORY_ONLY", name = "all_flight_identifiers")
+
+
+```
+
+
+## Combine all matched records and pull track and trajectory data
+
+1. Join threaded track to joined track and trajectory identifiers
+2. Join flight trajectory to joined track and trajectory identifiers and threaded track
+
+```{r combine_records, include=TRUE, paged.print=FALSE}
+
+# Merge ThreadedTrack from MGFI-CAAS onto these flights data. But do not write to memory. Execute these as one, now that the 
+# back-end data has been assembled.
+flights <- spark_read_cda(
+    sc, 
+    data_type = "ThreadedTrack",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED"),
+    schema = get_threaded_track_schema(sc),
+    input_root = input_caas_track_root,
+    ensure_consistent = FALSE
+  ) %>%
+  sdf_select(
+    caas_track_key = primary_key,
+    caas_track_points = points
+  ) %>%
+  right_join(tbl(sc, "all_flight_identifiers"), by = c("caas_track_key" = "caas_track_key"))
+
+# Merge ThreadedTrack from MGFI onto these flights data. But do not write to memory. Execute these as one, now that the 
+# back-end data has been assembled.
+flights <- spark_read_cda(
+    sc, 
+    data_type = "ThreadedTrack",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    predicates = c("ASSOCIATED"),
+    schema = get_threaded_track_schema(sc),
+    input_root = input_mgfi_track_root
+  ) %>%
+  sdf_select(
+    mgfi_track_key = primary_key,
+    mgfi_track_points = points
+  ) %>%
+  right_join(flights, by = c("mgfi_track_key" = "mgfi_track_key"))
+  
+# Merge FlightPlanTrajectories from MGFI-CAAS onto these flights data. But do not write to memory. Execute these as one, now that the 
+# back-end data has been assembled.
+flights <- spark_read_cda(
+    sc, 
+    data_type = "FlightPlanTrajectories",
+    start_date = outer_start_date, 
+    end_date = outer_end_date,
+    schema = get_fp_traj_schema(sc),
+    input_root = input_traj_root
+  ) %>%
+  sdf_unnest(segments) %>%
+  sdf_select(
+    caas_trajectories_key = primary_key,
+    caas_trajectory_points = points,
+    caas_trajectory_fixes = route
+  ) %>%
+  right_join(flights, by = c("caas_trajectories_key" = "caas_trajectories_key"))
+
+```
+
+## Test ouput
+
+```{r no_pruning, include=TRUE, eval=TRUE, paged.print=FALSE}
+
+flights <- flights %>%
+  select(-salt_key) %>%
+  mutate(
+    op_date = coalesce(
+      caas_ara_actual_departure_time,
+      mgfi_fs_scheduled_departure_time,
+      #caas_fp_actual_departure_time,
+      #mgfi_ara_actual_departure_time,
+      mgfi_tt_start_time,
+      caas_tt_start_time,
+      caas_ara_actual_arrival_time,
+      mgfi_fs_scheduled_arrival_time,
+      mgfi_ara_actual_departure_time,
+      mgfi_tt_end_time,
+      caas_tt_end_time
+    )
+  ) %>%
+  mutate(
+    op_date = as.Date(
+      date_trunc(
+        "DAY", timestamp_millis(op_date)
+      )
+    ),
+    op_year = date_format(op_date, "yyyy"),
+    op_month = date_format(op_date, "MM"),
+    op_day = date_format(op_date, "dd")
+  ) %>%
+  filter(between(op_date, month_start, month_end)) %>%
+  sdf_repartition(partition_by = "op_date")
+
+```
+
+## Write to HDFS
+
+```{r write_to_hdfs, include=TRUE, paged.print=FALSE}
+
+hdfs_output_dir <- paste0(hdfs_project_root, Sys.getenv("USER"), "/caas_merge_6", output_subdirectory)
+#hdfs_output_dir <- paste0(hdfs_project_root, Sys.getenv("USER"), output_subdirectory, data_year, "/", data_month, "/")
+
+spark_write_parquet(
+  x = flights %>% filter((op_date >= month_start & op_date <= month_end) | is.na(op_date)), 
+  path = hdfs_output_dir, 
+  mode = "append",
+  partition_by = c("op_year", "op_month", "op_day")
+)
+
+```
+
+## Spark Disconnect
+
+```{r spark_disconnect, include=TRUE}
+
+if (exists("sc")) spark_disconnect(sc)
+
+```
+
+
+```{r}
+
+Sys.time()
+
+```
+
+
